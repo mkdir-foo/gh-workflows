@@ -1,0 +1,267 @@
+# A GitHub Actions workflow file. The self-hosted runner registered against this repo
+# executes it. Trigger conditions are the `on:` block below;
+# outside of those triggers (or a manual `workflow_dispatch`), none of this
+# runs anywhere. Logs and failures live in the repo's Actions tab / `gh run`,
+# not in any local file.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: self-hosted
+    env:
+      AWS_REGION: us-east-1
+      SITE_ALIAS: ${{ vars.SITE_ALIAS }}
+      CA_DOMAIN: django
+      CA_REPO: sites
+      CA_NAMESPACE: django
+      CA_FORMAT: generic
+      SSM_DOCUMENT: django-site-deploy
+      BOOTSTRAP_VERSION: "5.3.8"
+      SASS_VERSION: "1.77.8"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Gates. Everything below assumes a uv-managed, template-derived repo with
+      # a correct alias. Fail here rather than half-deploying.
+      - name: Preflight
+        run: |
+          set -euo pipefail
+
+          test -n "${SITE_ALIAS}" \
+            || { echo "::error::SITE_ALIAS repo variable is not set"; exit 1; }
+
+          # uv is a hard requirement. A pip-managed repo is out of scope for
+          # this migration -- flag and abort, do not convert it here.
+          if [ -f requirements.txt ] || [ ! -f uv.lock ]; then
+            echo "::error::Not uv-managed (requirements.txt present or uv.lock missing). Migration out of scope."
+            exit 1
+          fi
+          test -f pyproject.toml
+
+          # The template's `create` target names the stylesheet after the alias.
+          # A wrong alias otherwise fails silently: it publishes a new
+          # CodeArtifact package and targets an EC2 tag matching nothing.
+          test -f "src/_config/${SITE_ALIAS}.scss" \
+            || { echo "::error::No src/_config/${SITE_ALIAS}.scss -- SITE_ALIAS is wrong"; exit 1; }
+
+          test -f src/manage.py
+          test -f src/settings.py
+          test -f startup
+
+      - name: Configure AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::133652389253:role/gha-mkdir-foo-deploy
+          aws-region: ${{ env.AWS_REGION }}
+
+      # uv and Python 3.14 come with the runner image (mkdir-foo/github-runner),
+      # so nothing is downloaded here.
+
+      - name: Compile SCSS
+        run: |
+          set -euo pipefail
+          scss_src="src/_config/${SITE_ALIAS}.scss"
+          scss_out="src/_config/static/css/main.css"
+          bootstrap_root="build/bootstrap"
+          bootstrap_scss="${bootstrap_root}/scss"
+
+          if [ ! -d "$bootstrap_scss" ]; then
+            echo "Bootstrap missing; fetching v${BOOTSTRAP_VERSION}"
+            mkdir -p build
+            tmp=$(mktemp -d)
+            curl -fsSL "https://github.com/twbs/bootstrap/archive/v${BOOTSTRAP_VERSION}.tar.gz" \
+              | tar -xz -C "$tmp"
+            rm -rf "$bootstrap_root"
+            mv "$tmp/bootstrap-${BOOTSTRAP_VERSION}" "$bootstrap_root"
+            rm -rf "$tmp"
+          fi
+
+          test -d "$bootstrap_scss"
+          mkdir -p "$(dirname "$scss_out")"
+
+          if ! command -v sass >/dev/null 2>&1; then
+            echo "sass missing; fetching v${SASS_VERSION}"
+            sass_tmp=$(mktemp -d)
+            curl -fsSL "https://github.com/sass/dart-sass/releases/download/${SASS_VERSION}/dart-sass-${SASS_VERSION}-linux-x64.tar.gz" \
+              | tar -xz -C "$sass_tmp"
+            echo "${sass_tmp}/dart-sass" >> "$GITHUB_PATH"
+            export PATH="${sass_tmp}/dart-sass:${PATH}"
+          fi
+
+          sass --load-path="$bootstrap_root" "$scss_src" "$scss_out"
+
+      # One environment shared by every subsequent manage.py call. The Makefile
+      # kept UV_PROJECT_ENVIRONMENT in a single shell; GHA runs each step in a
+      # new one, so the path goes through $GITHUB_ENV to survive.
+      - name: Install Python deps
+        run: |
+          set -euo pipefail
+          venv="$(mktemp -d)"
+          echo "UV_PROJECT_ENVIRONMENT=${venv}" >> "$GITHUB_ENV"
+          export UV_PROJECT_ENVIRONMENT="${venv}"
+          uv sync --locked --no-dev
+      # DEBUG_MODE=True selects sqlite defaults and sets the secret id to None,
+      # so the build makes no Secrets Manager call and needs no live database.
+      # `compress` is mandatory: offline compression is on, so templates fail at
+      # runtime without the generated manifest.
+      #
+      # `uv run --no-sync` resolves against UV_PROJECT_ENVIRONMENT. Calling
+      # python3 directly would build against whatever the runner image has.
+      - name: Collectstatic and compress
+        run: |
+          set -euo pipefail
+          rm -rf src/collect
+          uv run --locked --no-sync python manage.py collectstatic --noinput -c
+          uv run --locked --no-sync python manage.py compress --force
+
+      - name: Generate SECRET_KEY
+        run: |
+          set -euo pipefail
+          key="$(uv run --locked --no-sync python -c '
+          from django.utils.crypto import get_random_string
+          print(get_random_string(50, "abcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*(-_=+)"))
+          ')"
+          printf 'default:\n  SECRET_KEY: "%s"\n' "$key" > src/.secrets.yaml
+
+      # The payload is everything under src/ except these, plus three root
+      # files. src/ is not a source directory in the deployed layout -- it
+      # becomes the package root, so src/manage.py ships as manage.py.
+      #
+      # The repo-root manage.py is a runpy delegator into src/ and is NOT in
+      # the payload: on the host there is no src/, so shipping it would break
+      # startup.
+      #
+      # Generated content ships: src/collect/ (collectstatic) and the compress
+      # CACHE. They are gitignored but are the whole point of the build.
+      #
+      # _config/media/ is excluded. Default storage is S3, so the local
+      # MEDIA_ROOT is vestigial; the old rsync shipped it only incidentally.
+      # No prod.env can ship -- *.env is excluded and there is no re-include.
+      - name: Declare tarball manifest
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cat > dist/exclude.txt <<'EOF'
+          __pycache__
+          *.py[cod]
+          *.env
+          *.log
+          *.sqlite3
+          src/_config/media
+          EOF
+          echo "Exclusions:"
+          cat dist/exclude.txt
+
+      # Two passes because xz-compressed archives cannot be appended to, and a
+      # single tar applies every --transform to every member in sequence, which
+      # would double-prefix the src/ tree.
+      #
+      # Version is the archive's own sha256, so republishing identical content
+      # is a no-op.
+      - name: Build tarball
+        run: |
+          set -euo pipefail
+          archive="dist/${SITE_ALIAS}.tar.xz"
+
+          tar -cf dist/payload.tar \
+            --exclude-from=dist/exclude.txt \
+            --transform="s,^src,${SITE_ALIAS}," \
+            src
+          tar -rf dist/payload.tar \
+            --transform="s,^,${SITE_ALIAS}/," \
+            startup pyproject.toml uv.lock
+
+          xz -T0 -c dist/payload.tar > "$archive"
+          rm -f dist/payload.tar
+
+          tar -tJf "$archive" > dist/manifest.txt
+          echo "Payload: $(wc -l < dist/manifest.txt) entries"
+          if grep -qE '(^|/)\.env$|\.env$' dist/manifest.txt; then
+            echo "::error::payload contains a .env file"
+            exit 1
+          fi
+          grep -qx "${SITE_ALIAS}/manage.py" dist/manifest.txt \
+            || { echo "::error::payload has no ${SITE_ALIAS}/manage.py"; exit 1; }
+
+          version=$(sha256sum "$archive" | cut -d' ' -f1)
+          echo "Package ready: $archive ($version)"
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "PACKAGE_ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - name: Publish to CodeArtifact and trigger SSM deploy
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          aws sts get-caller-identity
+
+          archive="${PACKAGE_ARCHIVE}"
+          version="${PACKAGE_VERSION}"
+          test -f "$archive"
+          echo "Archive $archive version=$version"
+
+          if aws codeartifact describe-package-version \
+              --domain "$CA_DOMAIN" \
+              --repository "$CA_REPO" \
+              --format "$CA_FORMAT" \
+              --namespace "$CA_NAMESPACE" \
+              --package "$SITE_ALIAS" \
+              --package-version "$version" >/dev/null 2>&1; then
+            echo "CodeArtifact already has ${SITE_ALIAS}@${version}"
+          else
+            aws codeartifact publish-package-version \
+              --no-cli-pager \
+              --domain "$CA_DOMAIN" \
+              --repository "$CA_REPO" \
+              --format "$CA_FORMAT" \
+              --namespace "$CA_NAMESPACE" \
+              --package "$SITE_ALIAS" \
+              --package-version "$version" \
+              --asset-content "$archive" \
+              --asset-name "${SITE_ALIAS}.tar.xz" \
+              --asset-sha256 "$version"
+            echo "Published ${SITE_ALIAS}@${version} to CodeArtifact"
+          fi
+
+          command_id=$(aws ssm send-command --no-cli-pager \
+            --document-name "$SSM_DOCUMENT" \
+            --targets "Key=tag:Name,Values=django-${SITE_ALIAS}" \
+            --parameters "SiteAlias=${SITE_ALIAS},PackageVersion=${version}" \
+            --query 'Command.CommandId' \
+            --output text)
+          echo "Started SSM deployment ${command_id} for ${SITE_ALIAS}@${version}"
+
+          # send-command only queues the work, so poll until the command ends.
+          # A tag matching no instance can end without an error, hence the
+          # target count check. The step's timeout-minutes bounds the loop.
+          while true; do
+            sleep 10
+            result=$(aws ssm list-commands --no-cli-pager \
+              --command-id "$command_id" \
+              --query 'Commands[0].[Status,TargetCount,StatusDetails]' \
+              --output text)
+            read -r status targets details <<<"$result"
+            echo "SSM status: ${status} ${details}"
+            case "$status" in
+              None|Pending|InProgress|Cancelling) ;;
+              *) break ;;
+            esac
+          done
+
+          if [ "$status" != "Success" ] || [ "$targets" -eq 0 ]; then
+            echo "::error::SSM deployment ${command_id}: ${status} (${details}), ${targets} target(s)"
+            exit 1
+          fi
